@@ -464,33 +464,76 @@ def _call_ai_with_busy(parent, ai_manager, fn, *, message, palette=None):
 
 _BACKGROUND_REMOVAL_MODEL = None
 
+# Torch 1.x lacks MPS kernels BEN2 needs (aten::roll) and returns wrong masks with
+# the CPU fallback, so Apple GPUs are used only from this Torch major version on.
+_MIN_TORCH_MAJOR_FOR_MPS = 2
+
+
+def _torch_major_version(torch_module) -> int:
+    try:
+        return int(str(torch_module.__version__).split(".", 1)[0])
+    except (AttributeError, ValueError):
+        return 0
+
+
+def _background_removal_device_name(torch_module) -> str:
+    """Choose CUDA, then Apple Metal (MPS) on a Torch that runs BEN2 correctly, then CPU."""
+    if torch_module.cuda.is_available():
+        return "cuda"
+    mps = getattr(getattr(torch_module, "backends", None), "mps", None)
+    if (
+        mps is not None
+        and _torch_major_version(torch_module) >= _MIN_TORCH_MAJOR_FOR_MPS
+        and mps.is_available()
+    ):
+        return "mps"
+    return "cpu"
+
 
 def _get_background_removal_model():
-    import torch
-    from ben2 import BEN_Base
-
     global _BACKGROUND_REMOVAL_MODEL
     if _BACKGROUND_REMOVAL_MODEL is not None:
         return _BACKGROUND_REMOVAL_MODEL
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    import torch
+    from ben2 import BEN_Base
+
+    device = torch.device(_background_removal_device_name(torch))
     model = BEN_Base.from_pretrained("PramaLLC/BEN2")
     model.to(device).eval()
     _BACKGROUND_REMOVAL_MODEL = model
     return model
 
 
-def remove_background_image(image: Image.Image) -> Image.Image:
+def _model_device_type(model) -> str:
+    try:
+        return next(model.parameters()).device.type
+    except (AttributeError, StopIteration, TypeError):
+        return "cpu"
+
+
+def _run_background_removal(images):
     model = _get_background_removal_model()
-    foreground = model.inference(image, refine_foreground=True)
+    try:
+        return model.inference(images, refine_foreground=True)
+    except (NotImplementedError, RuntimeError) as exc:
+        if _model_device_type(model) != "mps":
+            raise
+        # An operator missing or failing on Metal must not break background removal.
+        print(f"BEN2 failed on Apple Metal; continuing on CPU: {exc}")
+        model.to("cpu")
+        return model.inference(images, refine_foreground=True)
+
+
+def remove_background_image(image: Image.Image) -> Image.Image:
+    foreground = _run_background_removal(image)
     return cast(Any, foreground).convert("RGBA")
 
 
 def remove_background_images(images: list[Image.Image]) -> list[Image.Image]:
     if not images:
         return []
-    model = _get_background_removal_model()
-    foregrounds = cast(list[Any], model.inference(images, refine_foreground=True))
+    foregrounds = cast(list[Any], _run_background_removal(images))
     return [cast(Any, foreground).convert("RGBA") for foreground in foregrounds]
 
 
